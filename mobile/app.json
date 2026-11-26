@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "ChordHub",
+    "slug": "chordhub-next",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "scheme": "chordhub",
+    "plugins": [
+      "expo-router",
+      "expo-web-browser",
+      "expo-asset",
+      "expo-font",
+      "expo-sharing"
+    ],
+    "ios": {
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "El Armonizador necesita el micrófono para analizar la altura de tu voz.",
+        "NSPhotoLibraryUsageDescription": "Selecciona una imagen para tu avatar."
+      }
+    },
+    "android": {},
+    "web": {
+      "bundler": "metro"
+    }
+  }
+}
