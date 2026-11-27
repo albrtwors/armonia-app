@@ -1,6 +1,13 @@
 'use client';
 
-import { useMemo, useState, type KeyboardEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -25,6 +32,7 @@ import {
 } from '@/lib/chords';
 import type { ChordMark, Paragraph, SongContent } from '@/lib/types';
 import SongLyrics from '@/components/SongLyrics';
+import { Modal } from '@/components/Ui';
 
 const QUICK_TITLES = ['Estrofa', 'Coro', 'Puente', 'Intro', 'Outro', 'Instrumental'];
 
@@ -36,11 +44,32 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
 
+function clampFabPosition(pos: { right: number; bottom: number }) {
+  if (typeof window === 'undefined') return pos;
+  return {
+    right: clamp(pos.right, 8, Math.max(8, window.innerWidth - 64)),
+    bottom: clamp(pos.bottom, 80, Math.max(80, window.innerHeight - 88)),
+  };
+}
+
+function splitPastedParagraphs(raw: string): string[] {
+  const normalized = raw.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return [];
+  return normalized
+    .split(/\n\s*\n+/)
+    .map((block) => block.trim())
+    .filter(Boolean);
+}
+
 function fitMarks(text: string, marks: ChordMark[]): ChordMark[] {
   const lines = text.split('\n');
   return marks
     .filter((mark) => mark.line >= 0 && mark.line < lines.length)
     .map((mark) => ({ ...mark, index: Math.min(mark.index, lines[mark.line]!.length) }));
+}
+
+function shiftMarksFromLine(marks: ChordMark[], line: number): ChordMark[] {
+  return marks.map((mark) => ({ ...mark, line: mark.line >= line ? mark.line + 1 : mark.line }));
 }
 
 function ensureParagraphs(content: SongContent): SongContent {
@@ -65,7 +94,7 @@ export default function ChordEditor({
 }) {
   const [content, setContent] = useState<SongContent>(() => ensureParagraphs(parseContent(initialContent)));
   const [activeParagraphId, setActiveParagraphId] = useState<string | null>(null);
-  const [target, setTarget] = useState<number | null>(null);
+  const [targets, setTargets] = useState<Record<string, number | null>>({});
   const [caret, setCaret] = useState<{ line: number; index: number } | null>(null);
   const [chordInput, setChordInput] = useState('C');
   const [query, setQuery] = useState('');
@@ -76,6 +105,16 @@ export default function ChordEditor({
   const [assistantChord, setAssistantChord] = useState('C');
   const [preview, setPreview] = useState(false);
   const [previewOffset, setPreviewOffset] = useState(0);
+  const [fabPos, setFabPos] = useState({ right: 20, bottom: 96 });
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const fabDrag = useRef<{ x: number; y: number; right: number; bottom: number; moved: boolean } | null>(null);
+
+  useEffect(() => {
+    const onResize = () => setFabPos((current) => clampFabPosition(current));
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const emit = (next: SongContent) => {
     setContent(next);
@@ -85,7 +124,16 @@ export default function ChordEditor({
   const activeParagraph =
     content.paragraphs.find((paragraph) => paragraph.id === activeParagraphId) ?? content.paragraphs[0] ?? null;
 
-  const targetFor = (paragraph: Paragraph) => (target !== null && target <= paragraph.repetitions ? target : null);
+  const targetFor = (paragraph: Paragraph) => {
+    const value = targets[paragraph.id] ?? null;
+    return value !== null && value <= paragraph.repetitions ? value : null;
+  };
+  const target = activeParagraph ? targetFor(activeParagraph) : null;
+  const setTargetFor = (paragraphId: string, next: number | null) =>
+    setTargets((current) => ({ ...current, [paragraphId]: next }));
+  const setTarget = (next: number | null) => {
+    if (activeParagraph) setTargetFor(activeParagraph.id, next);
+  };
   const marksFor = (paragraph: Paragraph, rep: number | null = targetFor(paragraph)) =>
     rep === null ? paragraph.chords : getRepeatChords(paragraph, rep);
 
@@ -130,9 +178,27 @@ export default function ChordEditor({
   const focusParagraph = (paragraph: Paragraph) => {
     if (activeParagraphId !== paragraph.id) {
       setActiveParagraphId(paragraph.id);
-      setTarget(null);
       setCaret(null);
     }
+  };
+
+  const pasteParagraphs = (paragraph: Paragraph, raw: string) => {
+    const blocks = splitPastedParagraphs(raw);
+    if (!blocks.length) return;
+    const created: Paragraph[] = blocks.map((text, index) => ({
+      id: newId('paragraph'),
+      title: index === 0 ? paragraph.title || 'Estrofa' : 'Estrofa',
+      text,
+      repetitions: index === 0 ? paragraph.repetitions : 1,
+      chords: [],
+    }));
+    const index = content.paragraphs.findIndex((item) => item.id === paragraph.id);
+    const paragraphs = [...content.paragraphs];
+    paragraphs.splice(index < 0 ? paragraphs.length : index, 1, ...created);
+    emit({ version: 2, paragraphs });
+    setActiveParagraphId(created[0]!.id);
+    setTargetFor(created[0]!.id, null);
+    setCaret(null);
   };
 
   const updateText = (paragraph: Paragraph, text: string, selectionStart: number) => {
@@ -150,6 +216,25 @@ export default function ChordEditor({
       return next;
     });
     setCaret(caretToLineIndex(text, selectionStart));
+  };
+
+  const insertChordGap = (paragraph: Paragraph) => {
+    const lines = paragraph.text.split('\n');
+    const line = clamp(caret?.line ?? lines.length - 1, 0, lines.length - 1) + 1;
+    updateParagraph(paragraph.id, (current) => {
+      const nextLines = current.text.split('\n');
+      nextLines.splice(line, 0, '');
+      const shift = (marks: ChordMark[]) => shiftMarksFromLine(marks, line);
+      const next: Paragraph = { ...current, text: nextLines.join('\n'), chords: shift(current.chords) };
+      if (current.repeatChords) {
+        next.repeatChords = Object.fromEntries(
+          Object.entries(current.repeatChords).map(([key, marks]) => [key, shift(marks)]),
+        );
+      }
+      return next;
+    });
+    setActiveParagraphId(paragraph.id);
+    setCaret({ line, index: 0 });
   };
 
   const insertChord = () => {
@@ -214,7 +299,6 @@ export default function ChordEditor({
 
   const editMark = (paragraph: Paragraph, mark: ChordMark) => {
     focusParagraph(paragraph);
-    setTarget(targetFor(paragraph));
     setCaret({ line: mark.line, index: mark.index });
     setChordInput(mark.chord);
     setMultiMode(false);
@@ -242,7 +326,7 @@ export default function ChordEditor({
     paragraphs.splice(afterIndex + 1, 0, paragraph);
     emit({ version: 2, paragraphs });
     setActiveParagraphId(paragraph.id);
-    setTarget(null);
+    setTargetFor(paragraph.id, null);
     setCaret({ line: 0, index: 0 });
   };
 
@@ -252,7 +336,7 @@ export default function ChordEditor({
     emit({ version: 2, paragraphs: content.paragraphs.filter((_, position) => position !== index) });
     if (removed && removed.id === activeParagraphId) {
       setActiveParagraphId(null);
-      setTarget(null);
+      setTargetFor(removed.id, null);
     }
   };
 
@@ -324,10 +408,176 @@ export default function ChordEditor({
     else if (!multiMode) insertChord();
   };
 
+  const onFabPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    fabDrag.current = {
+      x: event.clientX,
+      y: event.clientY,
+      right: fabPos.right,
+      bottom: fabPos.bottom,
+      moved: false,
+    };
+  };
+
+  const onFabPointerMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = fabDrag.current;
+    if (!drag) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 5) drag.moved = true;
+    setFabPos(clampFabPosition({ right: drag.right - dx, bottom: drag.bottom - dy }));
+  };
+
+  const onFabPointerUp = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = fabDrag.current;
+    fabDrag.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (drag && !drag.moved) setPaletteOpen(true);
+  };
+
   const isCustomized =
     target !== null &&
     !!activeParagraph?.repeatChords &&
     Object.prototype.hasOwnProperty.call(activeParagraph.repeatChords, String(target - 1));
+
+  const renderPalette = (idPrefix: string) => (
+    <section className="card space-y-3" aria-labelledby={`${idPrefix}-chord-selector-title`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 id={`${idPrefix}-chord-selector-title`} className="section-title">
+          Acorde
+        </h3>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={multiMode}
+          className={`chip transition ${multiMode ? 'border-accent text-accent' : ''}`}
+          onClick={() => {
+            setMultiMode(!multiMode);
+            setAssistant(false);
+          }}
+        >
+          <WandSparkles size={13} />
+          Modo selección múltiple
+        </button>
+      </div>
+
+      <div className="relative">
+        <Search size={15} className="absolute left-3 top-3 text-muted" aria-hidden="true" />
+        <input
+          className="input pl-9 font-mono"
+          value={chordInput}
+          onChange={(event) => setChordInput(event.target.value)}
+          onKeyDown={onChordKeyDown}
+          aria-label="Acorde actual"
+          placeholder="C, Am7, F#m..."
+        />
+      </div>
+
+      <div className="flex flex-wrap gap-1.5">
+        {CHORD_SUFFIXES.map((suffix) => (
+          <button
+            key={suffix || 'root'}
+            type="button"
+            className="rounded-lg border border-line bg-panel px-2 py-1 font-mono text-xs text-muted transition hover:border-accent/50 hover:text-accent"
+            onClick={() => applyModifier(suffix)}
+          >
+            {suffix || 'raíz'}
+          </button>
+        ))}
+        {['#', 'b'].map((modifier) => (
+          <button
+            key={modifier}
+            type="button"
+            className="rounded-lg border border-line bg-panel px-2 py-1 font-mono text-xs text-muted transition hover:border-accent/50 hover:text-accent"
+            onClick={() => applyModifier(modifier)}
+          >
+            {modifier}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap gap-1.5">
+        {filteredChords.map((chord) => (
+          <button
+            key={chord}
+            type="button"
+            onClick={() => setChordInput(chord)}
+            className={`rounded-lg border px-2 py-1 font-mono text-xs transition ${
+              chordInput === chord
+                ? 'border-accent bg-accent/15 text-accent'
+                : 'border-line bg-panel text-muted hover:text-ink'
+            }`}
+          >
+            {chord}
+          </button>
+        ))}
+      </div>
+
+      <div className="relative">
+        <input
+          className="input pl-9"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          aria-label="Buscar acorde"
+          placeholder="Buscar acorde..."
+        />
+        <Search size={15} className="absolute left-3 top-3 text-muted" aria-hidden="true" />
+      </div>
+
+      {!multiMode ? (
+        <button type="button" className="btn btn-primary w-full" onClick={insertChord}>
+          <Plus size={16} /> Insertar acorde en el cursor
+        </button>
+      ) : (
+        <div className="space-y-3">
+          <button
+            type="button"
+            className="btn w-full"
+            disabled={!selectedPositions.length || !chordInput.trim()}
+            onClick={() => applyChordsAt(selectedPositions, chordInput)}
+          >
+            <Check size={16} /> Aplicar a todas las posiciones ({selectedPositions.length})
+          </button>
+          <button
+            type="button"
+            className={`btn w-full ${assistant ? 'border-accent text-accent' : ''}`}
+            disabled={!selectedPositions.length}
+            onClick={() => {
+              setAssistant(!assistant);
+              setAssistantIndex(0);
+              setAssistantChord(chordInput || 'C');
+            }}
+          >
+            <WandSparkles size={16} /> Asistente paso a paso
+          </button>
+          {assistant ? (
+            <div className="rounded-xl border border-accent/40 bg-accent/10 p-3">
+              <p className="mb-2 text-xs text-accent">
+                Marcador {Math.min(assistantIndex + 1, selectedPositions.length)} de {selectedPositions.length}
+              </p>
+              <div className="flex gap-2">
+                <input
+                  className="input font-mono"
+                  value={assistantChord}
+                  onChange={(event) => setAssistantChord(event.target.value)}
+                  onKeyDown={onChordKeyDown}
+                  aria-label="Acorde del asistente"
+                />
+                <button type="button" className="btn btn-primary shrink-0" onClick={assignAssistant}>
+                  Asignar
+                </button>
+              </div>
+              <p className="mt-2 text-[11px] text-muted">
+                Pulsa Enter o haz clic en el carácter resaltado.
+              </p>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </section>
+  );
 
   return (
     <div className="space-y-4">
@@ -381,140 +631,7 @@ export default function ChordEditor({
         ) : null}
       </section>
 
-      <section className="card space-y-3" aria-labelledby="chord-selector-title">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 id="chord-selector-title" className="section-title">
-            Acorde
-          </h3>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={multiMode}
-            className={`chip transition ${multiMode ? 'border-accent text-accent' : ''}`}
-            onClick={() => {
-              setMultiMode(!multiMode);
-              setAssistant(false);
-            }}
-          >
-            <WandSparkles size={13} />
-            Modo selección múltiple
-          </button>
-        </div>
-
-        <div className="relative">
-          <Search size={15} className="absolute left-3 top-3 text-muted" aria-hidden="true" />
-          <input
-            className="input pl-9 font-mono"
-            value={chordInput}
-            onChange={(event) => setChordInput(event.target.value)}
-            onKeyDown={onChordKeyDown}
-            aria-label="Acorde actual"
-            placeholder="C, Am7, F#m..."
-          />
-        </div>
-
-        <div className="flex flex-wrap gap-1.5">
-          {CHORD_SUFFIXES.map((suffix) => (
-            <button
-              key={suffix || 'root'}
-              type="button"
-              className="rounded-lg border border-line bg-panel px-2 py-1 font-mono text-xs text-muted transition hover:border-accent/50 hover:text-accent"
-              onClick={() => applyModifier(suffix)}
-            >
-              {suffix || 'raíz'}
-            </button>
-          ))}
-          {['#', 'b'].map((modifier) => (
-            <button
-              key={modifier}
-              type="button"
-              className="rounded-lg border border-line bg-panel px-2 py-1 font-mono text-xs text-muted transition hover:border-accent/50 hover:text-accent"
-              onClick={() => applyModifier(modifier)}
-            >
-              {modifier}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap gap-1.5">
-          {filteredChords.map((chord) => (
-            <button
-              key={chord}
-              type="button"
-              onClick={() => setChordInput(chord)}
-              className={`rounded-lg border px-2 py-1 font-mono text-xs transition ${
-                chordInput === chord
-                  ? 'border-accent bg-accent/15 text-accent'
-                  : 'border-line bg-panel text-muted hover:text-ink'
-              }`}
-            >
-              {chord}
-            </button>
-          ))}
-        </div>
-
-        <div className="relative">
-          <input
-            className="input pl-9"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            aria-label="Buscar acorde"
-            placeholder="Buscar acorde..."
-          />
-          <Search size={15} className="absolute left-3 top-3 text-muted" aria-hidden="true" />
-        </div>
-
-        {!multiMode ? (
-          <button type="button" className="btn btn-primary w-full" onClick={insertChord}>
-            <Plus size={16} /> Insertar acorde en el cursor
-          </button>
-        ) : (
-          <div className="space-y-3">
-            <button
-              type="button"
-              className="btn w-full"
-              disabled={!selectedPositions.length || !chordInput.trim()}
-              onClick={() => applyChordsAt(selectedPositions, chordInput)}
-            >
-              <Check size={16} /> Aplicar a todas las posiciones ({selectedPositions.length})
-            </button>
-            <button
-              type="button"
-              className={`btn w-full ${assistant ? 'border-accent text-accent' : ''}`}
-              disabled={!selectedPositions.length}
-              onClick={() => {
-                setAssistant(!assistant);
-                setAssistantIndex(0);
-                setAssistantChord(chordInput || 'C');
-              }}
-            >
-              <WandSparkles size={16} /> Asistente paso a paso
-            </button>
-            {assistant ? (
-              <div className="rounded-xl border border-accent/40 bg-accent/10 p-3">
-                <p className="mb-2 text-xs text-accent">
-                  Marcador {Math.min(assistantIndex + 1, selectedPositions.length)} de {selectedPositions.length}
-                </p>
-                <div className="flex gap-2">
-                  <input
-                    className="input font-mono"
-                    value={assistantChord}
-                    onChange={(event) => setAssistantChord(event.target.value)}
-                    onKeyDown={onChordKeyDown}
-                    aria-label="Acorde del asistente"
-                  />
-                  <button type="button" className="btn btn-primary shrink-0" onClick={assignAssistant}>
-                    Asignar
-                  </button>
-                </div>
-                <p className="mt-2 text-[11px] text-muted">
-                  Pulsa Enter o haz clic en el carácter resaltado.
-                </p>
-              </div>
-            ) : null}
-          </div>
-        )}
-      </section>
+      {renderPalette('inline')}
 
       <section className="space-y-3" aria-labelledby="paragraphs-title">
         <div className="flex items-center justify-between">
@@ -576,13 +693,38 @@ export default function ChordEditor({
                     onChange={(event) => {
                       const repetitions = clamp(Number(event.target.value) || 1, 1, 20);
                       updateParagraph(paragraph.id, (current) => ({ ...current, repetitions }));
-                      if (target !== null && target > repetitions) setTarget(null);
+                      const currentTarget = targetFor(paragraph);
+                      if (currentTarget !== null && currentTarget > repetitions) setTargetFor(paragraph.id, null);
                     }}
                   />
                 </div>
-                <span className="pb-2.5 text-xs text-muted">
-                  {rep === null ? 'Editando acordes base' : `Editando repetición ${rep}`}
-                </span>
+                <div className="flex flex-wrap gap-1.5 pb-2.5" aria-label="Sección de acordes de este párrafo">
+                  <button
+                    type="button"
+                    className={`chip transition ${rep === null ? 'border-accent text-accent' : ''}`}
+                    onClick={() => {
+                      focusParagraph(paragraph);
+                      setTargetFor(paragraph.id, null);
+                    }}
+                    aria-pressed={rep === null}
+                  >
+                    Base
+                  </button>
+                  {Array.from({ length: paragraph.repetitions }, (_, position) => position + 1).map((position) => (
+                    <button
+                      key={position}
+                      type="button"
+                      className={`chip transition ${rep === position ? 'border-accent text-accent' : ''}`}
+                      onClick={() => {
+                        focusParagraph(paragraph);
+                        setTargetFor(paragraph.id, position);
+                      }}
+                      aria-pressed={rep === position}
+                    >
+                      Rep {position}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="flex min-h-6 flex-wrap items-center gap-1.5">
@@ -688,7 +830,26 @@ export default function ChordEditor({
                           </button>
                         );
                       })}
-                      {!lineText ? <span className="text-muted/50">Línea vacía</span> : null}
+                      {!lineText ? (
+                        <button
+                          key={`${paragraph.id}:${lineIndex}:gap`}
+                          type="button"
+                          onClick={() => {
+                            focusParagraph(paragraph);
+                            const gapKey = `${paragraph.id}:${lineIndex}:0`;
+                            if (assistant && assistantKey === gapKey) {
+                              assignAssistant();
+                              return;
+                            }
+                            togglePosition(gapKey);
+                            setCaret({ line: lineIndex, index: 0 });
+                          }}
+                          aria-label={`Párrafo ${paragraphIndex + 1}, línea ${lineIndex + 1}, hueco de acordes`}
+                          className="inline-flex h-7 w-8 items-center justify-center rounded-sm border border-dashed border-line text-muted transition hover:border-accent hover:text-accent"
+                        >
+                          ·
+                        </button>
+                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -699,6 +860,12 @@ export default function ChordEditor({
                   onChange={(event) =>
                     updateText(paragraph, event.target.value, event.target.selectionStart ?? event.target.value.length)
                   }
+                  onPaste={(event) => {
+                    const text = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
+                    if (!/\n\s*\n/.test(text)) return;
+                    event.preventDefault();
+                    pasteParagraphs(paragraph, text);
+                  }}
                   onSelect={(event) => {
                     focusParagraph(paragraph);
                     setCaret(caretToLineIndex(event.currentTarget.value, event.currentTarget.selectionStart ?? 0));
@@ -735,6 +902,15 @@ export default function ChordEditor({
                   aria-label={`Añadir párrafo después de ${paragraphIndex + 1}`}
                 >
                   <Plus size={13} /> Añadir
+                </button>
+                <button
+                  type="button"
+                  className="btn text-xs"
+                  onClick={() => insertChordGap(paragraph)}
+                  title="Línea vacía para colocar acordes o marcar un corte"
+                  aria-label={`Añadir hueco de acordes en el párrafo ${paragraphIndex + 1}`}
+                >
+                  <Plus size={13} /> Hueco de acordes
                 </button>
                 <button
                   type="button"
@@ -799,6 +975,26 @@ export default function ChordEditor({
           </div>
         ) : null}
       </section>
+
+      <button
+        type="button"
+        className="fixed z-40 flex h-14 w-14 touch-none items-center justify-center rounded-full bg-accent text-bg shadow-phone ring-1 ring-accent/50"
+        style={{ right: fabPos.right, bottom: fabPos.bottom }}
+        onPointerDown={onFabPointerDown}
+        onPointerMove={onFabPointerMove}
+        onPointerUp={onFabPointerUp}
+        onPointerCancel={() => {
+          fabDrag.current = null;
+        }}
+        aria-label="Abrir selector de acordes flotante"
+        title="Arrastra para mover · toca para abrir"
+      >
+        <WandSparkles size={22} />
+      </button>
+
+      <Modal open={paletteOpen} onClose={() => setPaletteOpen(false)} title="Selector rápido">
+        <div className="max-h-[70vh] overflow-y-auto pr-1">{renderPalette('fab')}</div>
+      </Modal>
     </div>
   );
 }
